@@ -1,0 +1,242 @@
+# Comprehensive Engineering Guide: Local Linux Hardware Q&A Assistant
+
+## 1. Executive Summary & Problem Breakdown
+
+### What is the Assistant?
+
+A local, natural-language conversational assistant (CLI or lightweight UI) that inspects a host Linux laptop's hardware specifications and answers user queries with high precision. Instead of letting the LLM guess or hallucinate hardware details, the system uses a **safe, deterministic tool-calling engine** to query Linux system utilities and return structured data.
+
+```
++-----------------------------------------------------------------------------------+
+| 1. USER INPUT                                                                     |
+|    "Can I upgrade my RAM, and by how much?"                                       |
++-----------------------------------------------------------------------------------+
+                                          |
+                                          v
++-----------------------------------------------------------------------------------+
+| 2. INTENT & TOOL SELECTION (LLM / Agent Router)                                   |
+|    Decides necessary tools: `get_memory_slots`, `get_max_memory_capacity`          |
++-----------------------------------------------------------------------------------+
+                                          |
+                                          v
++-----------------------------------------------------------------------------------+
+| 3. SECURE SYSTEM EXECUTION ENGINE                                                 |
+|    Validates command against strict Allow-list -> Invokes scoped Helper Daemon    |
+|    Runs `dmidecode -t memory` / parses `/proc/meminfo`                            |
++-----------------------------------------------------------------------------------+
+                                          |
+                                          v
++-----------------------------------------------------------------------------------+
+| 4. PARSER & NORMALIZER                                                            |
+|    Transforms raw unstructured command stdout into validated JSON                 |
++-----------------------------------------------------------------------------------+
+                                          |
+                                          v
++-----------------------------------------------------------------------------------+
+| 5. CONTEXTUAL ANSWER SYNTHESIS                                                    |
+|    LLM formats response using only verified JSON data                             |
+|    "You have 16 GB installed in 1 of 2 slots. Maximum supported is 64 GB..."     |
++-----------------------------------------------------------------------------------+
+```
+
+### Key Engineering Challenges
+
+1. **Security & Arbitrary Code Execution Risks:** Preventing shell injection, flag manipulation, and unauthorized system changes (e.g., blocking `rm -rf`, network calls, or arbitrary binary execution).
+2. **Privilege Escalation Strategy:** Commands like `dmidecode` require `root` privileges, whereas running the whole LLM agent as `root` is a major security risk.
+3. **Output Parsing & Normalization:** Translating inconsistent, distro-dependent CLI outputs (from `lscpu`, `lsblk`, `dmidecode`, `lspci`) into predictable structured schemas.
+4. **Hallucination Control & Accuracy:** Ensuring the LLM adheres strictly to retrieved system facts and safely reports *"Data unavailable"* rather than guessing missing specs.
+
+## 2. System Architecture & Tool-Calling Pipeline
+
+```
+                       +-----------------------------------+
+                       |    User Chat Interface (CLI/UI)   |
+                       +-----------------------------------+
+                                         |
+                                         v
+                       +-----------------------------------+
+                       |    Conversation State & Context   |
+                       +-----------------------------------+
+                                         |
+                                         v
++-----------------------------------------------------------------------------------+
+|                           LLM ORCHESTRATION ENGINE                                 |
+|                                                                                   |
+|  +---------------------------+                +--------------------------------+  |
+|  | Function / Tool Selector  | <============> | System Prompt & Dynamic Specs  |  |
+|  +---------------------------+                +--------------------------------+  |
++-----------------------------------------------------------------------------------+
+                                         |
+                       (Structured Tool Call Request)
+                                         v
++-----------------------------------------------------------------------------------+
+|                     SAFE EXECUTION & PARSING SERVICE                              |
+|                                                                                   |
+|  +------------------------+  +------------------------+  +---------------------+  |
+|  | Command Allow-List     |  | Privileged Helper      |  | Regex/Text Parsers  |  |
+|  | Verification           |  | (Polkit / Sudo Daemon) |  | (Structured JSON)   |  |
+|  +------------------------+  +------------------------+  +---------------------+  |
++-----------------------------------------------------------------------------------+
+                                         |
+                            (Normalized Data JSON)
+                                         v
++-----------------------------------------------------------------------------------+
+|                       FINAL RESPONSE GENERATOR (LLM)                              |
++-----------------------------------------------------------------------------------+
+```
+
+## 3. Tool-Calling & Execution Architecture
+
+### Allow-List & Execution Safety Model
+
+**Rule:** The LLM *never* generates arbitrary bash strings. It only selects pre-defined **Tool Names** with specific, validated parameter schemas.
+
+```
+       [LLM Request: "run_command('dmidecode; rm -rf /')"]
+                                |
+                                v
+                +-------------------------------+
+                |  Is function in Allow-List?   |
+                +-------------------------------+
+                     |                     |
+                  (No / Invalid)       (Yes: Safe Tool ID)
+                     |                     |
+                     v                     v
+            [REJECT EXECUTION]     [Map to Fixed Binary Path]
+                                   `execve("/usr/sbin/dmidecode", ["-t", "memory"])`
+```
+
+1. **No Subshell Spawning (`shell=False`):** Commands are executed directly via OS syscalls (`execve`), bypassing `/bin/sh` to prevent command chaining via `;`, `&&`, or `|`.
+2. **Fixed Arguments:** Tools accept only strict scalar inputs (e.g., `device_name="nvme0n1"`) validated via regex or enum constraints before passing to the system wrapper.
+
+### Handling `root` Permissions Safely
+
+Running the agent as root creates severe vulnerability vectors. Use one of three strategies:
+
+| **Strategy** | **Mechanism** | **Trade-Offs** | **Recommended For** |
+| --- | --- | --- | --- |
+| **A. Scoped Sudo Rules** | Configure `/etc/sudoers.d/hw-assistant` to allow running *only* specific binaries without password (e.g., `user ALL=(ALL) NOPASSWD: /usr/sbin/dmidecode`). | Simple, robust, standard Linux privilege escalation pattern. | **Production / CLI Demos** |
+| **B. Background Privilege Daemon** | A small system service running as `root` exposes a local IPC socket (Unix Domain Socket / gRPC) with explicit endpoints (e.g., `GetDmiInfo`). | High security, decoupled architecture, requires installing a system service. | **Enterprise / Desktop Apps** |
+| **C. Non-Root Fallbacks** | Read from unprivileged interfaces (`/proc`, `/sys`, `lscpu`, `lsblk`, `lspci`). | Safe, no setup required, but misses deep DMI BIOS data like max physical RAM capacity. | **Zero-Install / Fallback Mode** |
+
+## 4. Data Models & Tool Definitions
+
+### Tool Definition Schema (OpenAI / Pydantic Style)
+
+```
+{
+  "name": "get_memory_topology",
+  "description": "Retrieves physical RAM details including installed capacity, total slots, available slots, speed, and maximum supported motherboard capacity.",
+  "parameters": {
+    "type": "OBJECT",
+    "properties": {
+      "include_empty_slots": {
+        "type": "BOOLEAN",
+        "description": "Set to true to return details on unused memory slots."
+      }
+    },
+    "required": []
+  }
+}
+```
+
+### Python Implementation: Tool Execution & Parsing Blueprint
+
+```
+import subprocess
+import json
+import re
+from typing import Dict, Any
+
+# 1. ALLOW-LIST MAP: Maps internal tool names directly to static system commands
+ALLOW_LISTED_TOOLS = {
+    "get_cpu_info": ["lscpu"],
+    "get_block_devices": ["lsblk", "-J", "-o", "NAME,SIZE,TYPE,MOUNTPOINT,MODEL,ROTA,TRAN"],
+    "get_memory_summary": ["free", "-b"],
+    "get_dmi_memory": ["sudo", "/usr/sbin/dmidecode", "-t", "memory"]
+}
+
+def execute_system_tool(tool_name: str, kwargs: dict) -> Dict[str, Any]:
+    """Safely executes an allow-listed tool without shell injection risks."""
+    if tool_name not in ALLOW_LISTED_TOOLS:
+        raise ValueError(f"Unauthorized tool execution attempt: {tool_name}")
+
+    cmd = ALLOW_LISTED_TOOLS[tool_name]
+
+    try:
+        # shell=False prevents shell execution vectors
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=5
+        )
+        return parse_tool_output(tool_name, result.stdout)
+    except subprocess.TimeoutExpired:
+        return {"error": f"Tool '{tool_name}' timed out after 5 seconds."}
+    except Exception as e:
+        return {"error": f"Execution failed: {str(e)}"}
+
+def parse_tool_output(tool_name: str, stdout: str) -> Dict[str, Any]:
+    """Parses raw text outputs into structured JSON for LLM consumption."""
+    if tool_name == "get_block_devices":
+        return json.loads(stdout)  # lsblk -J returns structured JSON directly
+
+    elif tool_name == "get_cpu_info":
+        cpu_data = {}
+        for line in stdout.splitlines():
+            if ":" in line:
+                key, val = line.split(":", 1)
+                cpu_data[key.strip()] = val.strip()
+        return cpu_data
+
+    elif tool_name == "get_dmi_memory":
+        # Extract Maximum Capacity and Slot Info using Regex
+        max_cap = re.search(r"Maximum Capacity:\s*(.+)", stdout)
+        devices = re.findall(r"Size:\s*(.+)", stdout)
+        installed = [d for d in devices if "No Module Installed" not in d]
+
+        return {
+            "maximum_capacity": max_cap.group(1) if max_cap else "Unknown",
+            "total_slots": len(devices),
+            "used_slots": len(installed),
+            "free_slots": len(devices) - len(installed),
+            "installed_modules": installed
+        }
+
+    return {"raw_output": stdout}
+```
+
+## 5. Recommended Tech Stack
+
+| **Component** | **Technology Choice** | **Rationale** |
+| --- | --- | --- |
+| **Agent Framework / Runtime** | **Python 3.11+ / Typer or Textual** | Typer or Textual provides clean, responsive Linux CLI/TUI interfaces. |
+| **Local LLM Engine (Offline)** | **Ollama / vLLM / llama.cpp** running `Llama-3.2-3B-Instruct` or `Qwen2.5-7B-Instruct` | Completely private, runs on-device without internet access, natively supports tool-calling outputs. |
+| **Cloud Fallback LLM (Optional)** | **OpenAI API / Anthropic Claude Haiku** | Fast, high precision function calling when internet is available. |
+| **Privilege Escalation** | **Scoped Sudoers (`/etc/sudoers.d/`)** | Lightweight, native to all Linux distributions. |
+| **Fallback Parsers** | **`JC` (JSON Convert CLI) / Python standard libraries** | `jc` is an open-source library that parses raw outputs of 100+ Linux commands into JSON automatically. |
+
+## 6. Critical Engineering Considerations & Interview Talking Points
+
+### A. Strict Anti-Hallucination & Uncertainty Handling
+
+- **System Prompt Requirement:** System prompts must instruct the LLM: *"Base your response solely on the provided JSON tool output. If the JSON does not contain the answer, state 'I cannot determine this hardware detail from system data' and list missing tools."*
+- **Fallback Hierarchy:** If `dmidecode` fails due to missing privileges or absent binaries, fall back to reading `/sys/class/dmi/id/` or `/proc/meminfo`.
+
+### B. Distro Portability & Tool Absence
+
+- **System Capability Discovery:** At application startup, run a fast system check (`shutil.which()`) to determine available CLI tools (`lsblk`, `dmidecode`, `lscpu`, `inxi`, `lspci`).
+- **Dynamic Tool Registry:** Register only available tools with the LLM. If `dmidecode` is missing, inform the agent context so it does not attempt to invoke it.
+
+### C. Multi-Turn Conversation & Follow-Up Context
+
+- **State Management:** Maintain a session memory buffer containing:
+    1. Historical conversation context.
+    2. Previously gathered hardware JSON blobs.
+- **Efficient Follow-Up Resolution:** When a user asks *"and what about the GPU?"* after asking about RAM, the agent checks cached hardware context first; if missing, it invokes `get_gpu_info` (`lspci` / `nvidia-smi`).
+
+### D. Privacy & Offline Mode
+
+- **Complete On-Device Operation:** Highlight that using a quantized local LLM (e.g., via Ollama running `Qwen2.5-7B`) ensures zero hardware data leaves the laptop, meeting strict security requirements.

@@ -1,0 +1,42 @@
+# Python bytecode and interpreter caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments (including this WSL project environment)
+/env/
+/.venv/
+/venv/
+
+# Test, coverage, type-checker and linter output
+.cache/
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+.mypy_cache/
+.ruff_cache/
+
+# Packaging/build output
+/build/
+/dist/
+*.egg-info/
+
+# Local secrets and machine-specific settings
+.env
+.env.*
+!.env.example
+!.env.template
+
+# Logs and temporary files
+*.log
+*.tmp
+*.swp
+*.swo
+
+# OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini
